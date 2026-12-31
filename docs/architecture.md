@@ -436,7 +436,9 @@ Packet-size negotiation (`Auto`): write SCPS with `ScpsFireTest | ScpsDoNotFragm
 sizes from the interface MTU (or 9000 if unknown / 16000 cap) down by binary search; a test packet
 arriving on the stream socket within 100 ms confirms the size. Do-not-fragment is mandatory on the probe:
 without it a device fragments an oversized test datagram, the host reassembles it, and a path MTU below the
-NIC MTU goes undetected. Fall back to 1500 if nothing is confirmed. The final SCPS write keeps the flag
+NIC MTU goes undetected. A device that refuses a candidate with `INVALID_PARAMETER` (the NIC MTU is above the
+device's own maximum) counts as a size that did not pass; any other error status fails the start. Fall back to
+1500 if nothing is confirmed. The final SCPS write keeps the flag
 bits the device had (do-not-fragment, big-endian; read once at start) and, in `Auto`, sets
 do-not-fragment because that is the condition the size was verified under.
 Start sequence: bind socket → set `ReceiveBufferSize` (log the actual value the OS granted) → write
