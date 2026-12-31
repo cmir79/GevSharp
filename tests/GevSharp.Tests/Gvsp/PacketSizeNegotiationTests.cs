@@ -11,6 +11,7 @@ public class PacketSizeNegotiationTests
     /// 파이어테스트 SCPS 쓰기에 테스트 데이터그램(IP 크기 − 28 바이트)으로 답하는 가짜 장치. maxPassingSize 를 넘는 크기는 답하지 않는다.
     /// shortAnswerBytes 가 양수면 그런 큰 후보에도 그만큼 짧은 데이터그램으로 답한다 — 경로가 나르지 못하는데도
     /// 무언가 도착하는 상황(앞 후보의 늦은 답, 다른 트래픽)을 만든다.
+    /// maxAcceptedSize 를 넘는 크기는 SCPS 쓰기 자체를 refusalStatus 로 거절한다.
     /// </summary>
     private sealed class FireTestDevice : IDisposable
     {
@@ -19,13 +20,18 @@ public class PacketSizeNegotiationTests
         private readonly FakeRegPort _regs;
         private readonly int _maxPassingSize;
         private readonly int _shortAnswerBytes;
+        private readonly int _maxAcceptedSize;
+        private readonly ushort _refusalStatus;
         private int _shortAnswers;
 
-        public FireTestDevice(FakeRegPort regs, int maxPassingSize, int shortAnswerBytes = 0)
+        public FireTestDevice(FakeRegPort regs, int maxPassingSize, int shortAnswerBytes = 0,
+            int maxAcceptedSize = int.MaxValue, ushort refusalStatus = GvcpConst.StatusInvalidParameter)
         {
             _regs = regs;
             _maxPassingSize = maxPassingSize;
             _shortAnswerBytes = shortAnswerBytes;
+            _maxAcceptedSize = maxAcceptedSize;
+            _refusalStatus = refusalStatus;
             _socket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
             // 점보 후보(최대 16000)를 실제로 내보내려면 송신 버퍼를 그만큼 키워야 한다.
             // macOS/BSD 는 한 데이터그램의 최대 크기를 송신 버퍼로 묶어서(기본 9216) 그보다 크면
@@ -47,6 +53,7 @@ public class PacketSizeNegotiationTests
 
             var size = (int)(value & GvbsAddr.ScpsSizeMask);
             lock (ProbedSizes) ProbedSizes.Add(size);
+            if (size > _maxAcceptedSize) throw new GevStatusException("WRITEREG", _refusalStatus, 0);
             var isPassing = size <= _maxPassingSize;
             if (!isPassing && _shortAnswerBytes <= 0) return;
 
@@ -152,6 +159,39 @@ public class PacketSizeNegotiationTests
         await rig.StartAsync();
 
         Assert.Equal(9000, rig.Stream.PacketSize);
+        Assert.Equal(new[] { 9000 }, device.ProbedSizes);
+    }
+
+    [Fact]
+    public async Task ARefusedSizeIsTooLargeNotAFailedStart()
+    {
+        // 호스트 MTU 가 장치의 상한보다 크면 장치가 SCPS 쓰기를 INVALID_PARAMETER 로 거절할 수 있다 — 침묵과 같이 "이 크기는 아니다" 로 읽고 내려간다.
+        await using var rig = new StreamRig(AutoOpt());
+        using var device = new FireTestDevice(rig.Regs, maxPassingSize: 16000, maxAcceptedSize: 9000);
+        rig.Stream.MtuResolver = _ => 16114;
+
+        await rig.StartAsync();
+
+        Assert.Equal(16000, device.ProbedSizes[0]);
+        Assert.InRange(rig.Stream.PacketSize, 8900, 9000);
+
+        var sent = rig.Sender.SendFrame(1, 200, 100, 0x01080001, seed: 5);
+        using var frame = await rig.ReceiveAsync();
+        Assert.True(frame.IsComplete);
+        Assert.True(frame.Data.Span.SequenceEqual(sent.Data));
+    }
+
+    [Fact]
+    public async Task AnyOtherRefusalStillFailsTheStart()
+    {
+        // 제어권을 잃은 것 같은 거절은 크기 문제가 아니다 — 작은 크기로 내려가며 가리지 않는다.
+        await using var rig = new StreamRig(AutoOpt());
+        using var device = new FireTestDevice(rig.Regs, maxPassingSize: 16000, maxAcceptedSize: 0, refusalStatus: GvcpConst.StatusAccessDenied);
+        rig.Stream.MtuResolver = _ => 9000;
+
+        var ex = await Assert.ThrowsAsync<GevStatusException>(() => rig.StartAsync());
+
+        Assert.Equal(GvcpConst.StatusAccessDenied, ex.Status);
         Assert.Equal(new[] { 9000 }, device.ProbedSizes);
     }
 

@@ -12,6 +12,7 @@ namespace GevSharp;
 /// 100 ms 안에 도착하면 그 크기는 경로 전체(장치·스위치·NIC)를 통과한 것이다.
 /// 테스트 패킷은 반드시 단편화 금지로 보내게 한다 — 단편화가 허용되면 경로 어딘가의 작은 MTU 를 장치 쪽 IP 계층이 쪼개고 호스트가 다시 붙여
 /// "통과" 로 보이므로, 검사가 잡아야 할 바로 그 경우(호스트 점보 프레임·중간 스위치 1500)를 놓친다.
+/// 장치가 크기를 INVALID_PARAMETER 로 거절해도 통과하지 못한 크기로 친다 — 호스트 MTU 가 장치의 상한보다 큰 경우다.
 /// 순서: MTU 그대로 → 1500 → 이분 탐색(통과 크기와 실패 크기 사이). MTU 를 모르면 9000 에서 시작하고, 아무것도 확인되지 않으면 1500.
 /// </summary>
 public sealed partial class GevStream
@@ -76,7 +77,17 @@ public sealed partial class GevStream
         DrainPending(socket, probe, _logSrc);
         // 단편화 금지가 없으면 경로보다 큰 후보도 쪼개져 도착해 통과로 오인된다. 장치 플래그(빅엔디언 등)는 그대로 둔다.
         var scps = GvbsAddr.ScpsFireTest | GvbsAddr.ScpsDoNotFragment | _scpsFlags | (uint)size;
-        await WriteRegAsync(GvbsAddr.ScpsOffset, scps, ct).ConfigureAwait(false);
+        try
+        {
+            await WriteRegAsync(GvbsAddr.ScpsOffset, scps, ct).ConfigureAwait(false);
+        }
+        catch (GevStatusException ex) when (ex.Status == GvcpConst.StatusInvalidParameter)
+        {
+            // 장치가 자기 상한을 넘는 크기를 침묵 대신 거절했다 — 이 크기가 아니라는 답이지 시작을 그만둘 이유가 아니다.
+            // 다른 상태(제어권 상실 등)는 크기 문제가 아니므로 그대로 올린다.
+            GevLog.Debug(_logSrc, $"Packet size probe {size}: refused by the device ({GvcpConst.StatusName(ex.Status)}).");
+            return false;
+        }
 
         var expectedBytes = size - GvspConst.IpUdpOverhead;
         var ok = await Task.Run(() => WaitForTestPacket(socket, probe, expectedBytes, FireTestTimeoutMs, _logSrc), ct).ConfigureAwait(false);
